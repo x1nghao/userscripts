@@ -2,6 +2,7 @@
 // @name                GitHub Show Contribution Languages
 // @namespace           https://github.com/felixonmars/userscripts
 // @version             0.2
+// @description         Show repository languages on GitHub profile contribution lists.
 // @author              felixonmars
 // @match               https://github.com/*
 // @homepageURL         https://github.com/felixonmars/userscripts
