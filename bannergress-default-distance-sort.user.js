@@ -8,6 +8,7 @@
 // @supportURL   https://github.com/felixonmars/userscripts/issues
 // @updateURL    https://raw.githubusercontent.com/felixonmars/userscripts/main/bannergress-default-distance-sort.user.js
 // @downloadURL  https://raw.githubusercontent.com/felixonmars/userscripts/main/bannergress-default-distance-sort.user.js
+// @license      MIT
 // @run-at       document-start
 // @grant        unsafeWindow
 // @noframes
