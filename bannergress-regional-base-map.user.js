@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bannergress Regional Base Map
 // @namespace    https://github.com/felixonmars/userscripts
-// @version      1.0
+// @version      1.1
 // @description  Replace Bannergress banner maps with Gaode tiles for China banners and Google Maps tiles elsewhere.
 // @match        https://bannergress.com/*
 // @homepageURL  https://github.com/felixonmars/userscripts
@@ -45,7 +45,9 @@
   let currentProvider = 'google';
   let routeRun = 0;
   let scanTimer;
+  let leafletPatched = false;
   const bannerProviders = new Map();
+  const maps = new Set();
 
   const decodePathPart = value => {
     try {
@@ -66,6 +68,128 @@
       country?.id === 'china-fbe3' ||
       banner?.countryCode === 'CN' ||
       banner?.countryShortName === 'CN';
+  };
+
+  const wgsToGcj = ({ lat, lng }) => {
+    if (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271) {
+      return null;
+    }
+
+    const x = lng - 105;
+    const y = lat - 35;
+    const sin = Math.sin;
+    const pi = Math.PI;
+    let dLat = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x));
+    let dLng = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x));
+    dLat += (40 * sin(6 * x * pi) + 40 * sin(2 * x * pi) + 40 * sin(y * pi) +
+      80 * sin(y / 3 * pi) + 320 * sin(y / 12 * pi) + 640 * sin(y / 30 * pi)) / 3;
+    dLng += (40 * sin(6 * x * pi) + 40 * sin(2 * x * pi) + 40 * sin(x * pi) +
+      80 * sin(x / 3 * pi) + 300 * sin(x / 12 * pi) + 600 * sin(x / 30 * pi)) / 3;
+
+    const a = 6378245;
+    const ee = 0.00669342162296594323;
+    const radLat = lat / 180 * pi;
+    const magic = 1 - ee * sin(radLat) * sin(radLat);
+    const sqrtMagic = Math.sqrt(magic);
+
+    return {
+      lat: lat + dLat * 180 / (a * (1 - ee) / (magic * sqrtMagic) * pi),
+      lng: lng + dLng * 180 / (a / sqrtMagic * Math.cos(radLat) * pi),
+    };
+  };
+
+  const fixChinaOffset = (layer, center) => {
+    if (currentProvider !== 'gaode' || !String(layer._url || '').includes(OSM_HOST)) {
+      return center;
+    }
+
+    const gcj = wgsToGcj(center);
+    return gcj && page.L?.latLng ? page.L.latLng(gcj.lat, gcj.lng) : center;
+  };
+
+  const refreshLeaflet = () => {
+    const L = page.L;
+    if (!leafletPatched || !L?.TileLayer) {
+      return;
+    }
+
+    for (const map of maps) {
+      try {
+        map._resetView?.(map.getCenter(), map.getZoom(), true);
+        map.eachLayer(layer => {
+          if (layer instanceof L.TileLayer && String(layer._url || '').includes(OSM_HOST)) {
+            layer.redraw();
+          }
+        });
+      } catch {
+        // The map can disappear during SPA navigation.
+      }
+    }
+  };
+
+  const useProvider = provider => {
+    const changed = currentProvider !== provider;
+    currentProvider = provider;
+    if (changed) {
+      refreshLeaflet();
+    }
+    scheduleScan();
+  };
+
+  const patchLeaflet = () => {
+    const L = page.L;
+    if (leafletPatched || !L?.TileLayer?.prototype || !L.GridLayer?.prototype || !L.Map?.addInitHook) {
+      return leafletPatched;
+    }
+
+    leafletPatched = true;
+    const getTiledPixelBounds = L.TileLayer.prototype._getTiledPixelBounds ||
+      L.GridLayer.prototype._getTiledPixelBounds;
+    const setZoomTransform = L.TileLayer.prototype._setZoomTransform ||
+      L.GridLayer.prototype._setZoomTransform;
+
+    L.TileLayer.prototype._getTiledPixelBounds = function (center) {
+      return getTiledPixelBounds.call(this, fixChinaOffset(this, center));
+    };
+    L.TileLayer.prototype._setZoomTransform = function (level, center, zoom) {
+      return setZoomTransform.call(this, level, fixChinaOffset(this, center), zoom);
+    };
+    L.Map.addInitHook(function () {
+      maps.add(this);
+      this.once('unload', () => maps.delete(this));
+    });
+
+    refreshLeaflet();
+    scheduleScan();
+    return true;
+  };
+
+  const watchLeaflet = () => {
+    if (patchLeaflet()) {
+      return;
+    }
+
+    try {
+      let pendingL = page.L;
+      Object.defineProperty(page, 'L', {
+        configurable: true,
+        get: () => pendingL,
+        set: value => {
+          pendingL = value;
+          Object.defineProperty(page, 'L', { configurable: true, writable: true, value });
+          patchLeaflet();
+        },
+      });
+    } catch {
+      // Fall back to polling when the page owns a non-configurable L property.
+    }
+
+    const timer = page.setInterval(() => {
+      if (patchLeaflet()) {
+        page.clearInterval(timer);
+      }
+    }, 50);
+    page.setTimeout(() => page.clearInterval(timer), 10000);
   };
 
   const rewriteTileUrl = value => {
@@ -145,16 +269,14 @@
     bannerProviders.set(bannerId, provider);
 
     if (bannerId === currentBannerId || banner?.id === currentBannerId) {
-      currentProvider = provider;
-      scheduleScan();
+      useProvider(provider);
     }
   };
 
   const fetchBannerProvider = async (bannerId, run) => {
     const cachedProvider = bannerProviders.get(bannerId);
     if (cachedProvider) {
-      currentProvider = cachedProvider;
-      scheduleScan();
+      useProvider(cachedProvider);
       return;
     }
 
@@ -181,20 +303,22 @@
 
     if (!match) {
       currentBannerId = null;
-      currentProvider = 'google';
-      scheduleScan();
+      useProvider('google');
       return;
     }
 
     const bannerId = decodePathPart(match[1]);
     if (currentBannerId !== bannerId) {
       currentBannerId = bannerId;
-      currentProvider = bannerProviders.get(bannerId) || 'google';
+      useProvider(bannerProviders.get(bannerId) || 'google');
+    } else {
+      scheduleScan();
     }
 
-    scheduleScan();
     fetchBannerProvider(bannerId, routeRun);
   };
+
+  watchLeaflet();
 
   for (let prototype = page.HTMLImageElement?.prototype; prototype; prototype = Object.getPrototypeOf(prototype)) {
     const descriptor = Object.getOwnPropertyDescriptor(prototype, 'src');
