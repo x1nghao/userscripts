@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Bannergress Regional Base Map
 // @namespace    https://github.com/felixonmars/userscripts
-// @version      1.2.0
+// @version      1.2.1
 // @description  Replace Bannergress and OpenBanners maps with Gaode tiles in mainland China and Google Maps tiles elsewhere.
 // @match        https://bannergress.com/*
 // @match        https://openbanners.org/*
+// @match        https://www.openbanners.org/*
 // @homepageURL  https://github.com/x1nghao/userscripts
 // @supportURL   https://github.com/x1nghao/userscripts/issues
 // @updateURL    https://raw.githubusercontent.com/x1nghao/userscripts/main/bannergress-regional-base-map.user.js
