@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bannergress Regional Base Map
 // @namespace    https://github.com/felixonmars/userscripts
-// @version      1.2.1
+// @version      1.2.2
 // @description  Replace Bannergress and OpenBanners maps with Gaode tiles in mainland China and Google Maps tiles elsewhere.
 // @match        https://bannergress.com/*
 // @match        https://openbanners.org/*
@@ -38,6 +38,7 @@
   const OPENBANNERS = /(^|\.)openbanners\.org$/i.test(page.location.hostname);
   const TRANSPARENT_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
   const MAX_BLOB_TILES = 600;
+  const BLOB_RETRY_MS = 60000;
 
   // Natural Earth 1:110m, Douglas-Peucker simplified. Used only to pick the
   // tile provider for a map viewport, not for the banner country lookup.
@@ -131,6 +132,7 @@
   const maps = new Set();
   const imageTargets = new WeakMap();
   const blobTiles = new Map();
+  const blobFailures = new Map();
 
   const decodePathPart = value => {
     try {
@@ -323,6 +325,9 @@
     }
 
     leafletPatched = true;
+    if (OPENBANNERS && L.Map.mergeOptions) {
+      L.Map.mergeOptions({ fadeAnimation: false });
+    }
     const getTiledPixelBounds = L.TileLayer.prototype._getTiledPixelBounds ||
       L.GridLayer.prototype._getTiledPixelBounds;
     const setZoomTransform = L.TileLayer.prototype._setZoomTransform ||
@@ -335,6 +340,10 @@
       return setZoomTransform.call(this, level, fixChinaOffset(this, center), zoom);
     };
     L.Map.addInitHook(function () {
+      if (OPENBANNERS) {
+        this.options.fadeAnimation = false;
+        this._container?.classList.remove('leaflet-fade-anim');
+      }
       maps.add(this);
       this.on('moveend zoomend', () => syncMapProvider(this));
       this.whenReady(() => syncMapProvider(this));
@@ -421,7 +430,14 @@
       return null;
     }
     const url = providers[currentProvider].url(coordinates);
-    return url === value ? null : { url, proxy: OPENBANNERS };
+    if (url === value) {
+      return null;
+    }
+    if (OPENBANNERS && blobFailures.has(url) &&
+      Date.now() - blobFailures.get(url) < BLOB_RETRY_MS) {
+      return null;
+    }
+    return { url, proxy: OPENBANNERS };
   };
 
   const trimBlobTiles = () => {
@@ -478,9 +494,12 @@
     blobTiles.set(target, entry);
     const fail = () => {
       blobTiles.delete(target);
+      blobFailures.set(target, Date.now());
       for (const waiting of entry.waiters) {
         if (imageTargets.get(waiting) === target) {
           setNativeImageSource(waiting, fallback);
+          imageTargets.delete(waiting);
+          delete waiting.dataset.bannergressBaseMap;
         }
       }
       entry.waiters.clear();
@@ -504,6 +523,7 @@
             fail();
             return;
           }
+          blobFailures.delete(target);
           for (const waiting of entry.waiters) {
             if (imageTargets.get(waiting) === target) {
               setNativeImageSource(waiting, entry.blobUrl);
@@ -543,15 +563,15 @@
       return;
     }
 
+    if (imageTargets.get(image) === target.url) {
+      loadBlobTile(image, target.url, value);
+      return;
+    }
+
     imageTargets.set(image, target.url);
     image.dataset.bannergressBaseMap = currentProvider;
-    // Keep the allowed OSM tile visible while the userscript request loads the
-    // replacement. OpenBanners' CSP does not allow Google/Gaode image hosts.
-    if (isOsmUrl(value)) {
-      setNativeImageSource(image, value);
-    } else {
-      setNativeImageSource(image, TRANSPARENT_PIXEL);
-    }
+    // Do not flash the OSM placeholder before the blob replacement arrives.
+    setNativeImageSource(image, TRANSPARENT_PIXEL);
     loadBlobTile(image, target.url, value);
   };
 
@@ -593,7 +613,7 @@
         managed = true;
       }
       const next = tileTarget(tile.src);
-      if (next) {
+      if (next && imageTargets.get(tile) !== next.url) {
         applyImageSource(tile, tile.src);
       }
     }
