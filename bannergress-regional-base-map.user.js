@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bannergress Regional Base Map
 // @namespace    https://github.com/felixonmars/userscripts
-// @version      1.2.3
+// @version      1.2.4
 // @description  Replace Bannergress and OpenBanners maps with Gaode tiles in mainland China and Google Maps tiles elsewhere.
 // @match        https://bannergress.com/*
 // @match        https://openbanners.org/*
@@ -36,7 +36,6 @@
   const API_BANNER_PATH = /^\/bnrs\/([^/]+)$/;
   const OSM_HOST = '.tile.openstreetmap.org';
   const OPENBANNERS = /(^|\.)openbanners\.org$/i.test(page.location.hostname);
-  const TRANSPARENT_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
   const MAX_CACHED_TILES = 600;
   const TILE_RETRY_MS = 60000;
 
@@ -599,8 +598,8 @@
 
     imageTargets.set(image, target.url);
     image.dataset.bannergressBaseMap = currentProvider;
-    // Do not flash the OSM placeholder before the replacement tile arrives.
-    setNativeImageSource(image, TRANSPARENT_PIXEL);
+    // Leave src unset until the replacement tile is ready so Leaflet keeps
+    // the previous zoom level visible instead of pruning it immediately.
     loadProxiedTile(image, target.url, value);
   };
 
