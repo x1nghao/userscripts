@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bannergress Regional Base Map
 // @namespace    https://github.com/felixonmars/userscripts
-// @version      1.2.4
+// @version      1.2.6
 // @description  Replace Bannergress and OpenBanners maps with Gaode tiles in mainland China and Google Maps tiles elsewhere.
 // @match        https://bannergress.com/*
 // @match        https://openbanners.org/*
@@ -21,6 +21,10 @@
 // @connect      wprd02.is.autonavi.com
 // @connect      wprd03.is.autonavi.com
 // @connect      wprd04.is.autonavi.com
+// @connect      webst01.is.autonavi.com
+// @connect      webst02.is.autonavi.com
+// @connect      webst03.is.autonavi.com
+// @connect      webst04.is.autonavi.com
 // @license      MIT
 // @run-at       document-start
 // @noframes
@@ -331,13 +335,57 @@
       L.GridLayer.prototype._getTiledPixelBounds;
     const setZoomTransform = L.TileLayer.prototype._setZoomTransform ||
       L.GridLayer.prototype._setZoomTransform;
+    const pruneTiles = L.GridLayer.prototype._pruneTiles;
+    const hasActiveCurrentTile = layer => {
+      for (const key in layer._tiles || {}) {
+        const tile = layer._tiles[key];
+        if (tile.current && tile.active && tile.coords.z === layer._tileZoom) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     L.TileLayer.prototype._getTiledPixelBounds = function (center) {
       return getTiledPixelBounds.call(this, fixChinaOffset(this, center));
     };
     L.TileLayer.prototype._setZoomTransform = function (level, center, zoom) {
+      if (OPENBANNERS && level && level.zoom !== this._tileZoom &&
+        !hasActiveCurrentTile(this) && level.el?.style.transform) {
+        return undefined;
+      }
       return setZoomTransform.call(this, level, fixChinaOffset(this, center), zoom);
     };
+    if (OPENBANNERS && pruneTiles) {
+      L.GridLayer.prototype._pruneTiles = function () {
+        if (this._map && this._tiles) {
+          let pendingCurrent = false;
+          for (const key in this._tiles) {
+            const tile = this._tiles[key];
+            if (tile.current && !tile.active) {
+              pendingCurrent = true;
+              break;
+            }
+          }
+          if (pendingCurrent) {
+            const promoted = [];
+            for (const key in this._tiles) {
+              const tile = this._tiles[key];
+              if (!tile.current && tile.active) {
+                tile.current = true;
+                promoted.push(tile);
+              }
+            }
+            pruneTiles.call(this);
+            for (const tile of promoted) {
+              tile.current = false;
+            }
+            return;
+          }
+        }
+        return pruneTiles.call(this);
+      };
+    }
     L.Map.addInitHook(function () {
       if (OPENBANNERS) {
         this.options.fadeAnimation = false;
@@ -488,6 +536,10 @@
     return `data:${mime};base64,${btoa(binary)}`;
   };
 
+  const alternateTileUrl = url => url.includes('//wprd0')
+    ? url.replace('//wprd0', '//webst0')
+    : url;
+
   const setNativeImageSource = (image, value) => {
     if (nativeImageSrcSet) {
       nativeImageSrcSet.call(image, value);
@@ -515,11 +567,33 @@
       return;
     }
 
-    entry = { dataUrl: null, waiters: new Set([image]) };
+    entry = { dataUrl: null, done: false, waiters: new Set([image]) };
     tileCache.set(target, entry);
     let timeoutTimer;
+    let generation = 0;
+    let attempt = 0;
+    const requestUrls = [target, alternateTileUrl(target)]
+      .filter((url, index, urls) => urls.indexOf(url) === index);
+    const finish = dataUrl => {
+      if (entry.done || tileCache.get(target) !== entry) {
+        return;
+      }
+      page.clearTimeout(timeoutTimer);
+      entry.done = true;
+      entry.dataUrl = dataUrl;
+      tileFailures.delete(target);
+      for (const waiting of entry.waiters) {
+        if (imageTargets.get(waiting) === target) {
+          setNativeImageSource(waiting, entry.dataUrl);
+        }
+      }
+      entry.waiters.clear();
+      trimTileCache();
+    };
     const fail = () => {
       page.clearTimeout(timeoutTimer);
+      generation += 1;
+      entry.done = true;
       tileCache.delete(target);
       tileFailures.set(target, Date.now());
       for (const waiting of entry.waiters) {
@@ -531,42 +605,73 @@
       }
       entry.waiters.clear();
     };
-    timeoutTimer = page.setTimeout(fail, 16000);
+    const retry = () => {
+      if (entry.done || tileCache.get(target) !== entry) {
+        return;
+      }
+      attempt += 1;
+      if (attempt < requestUrls.length) {
+        request(requestUrls[attempt]);
+      } else {
+        fail();
+      }
+    };
+    const request = url => {
+      const current = ++generation;
+      page.clearTimeout(timeoutTimer);
+      timeoutTimer = page.setTimeout(() => {
+        if (current === generation) {
+          retry();
+        }
+      }, 12000);
 
-    try {
-      gmRequest({
-        method: 'GET',
-        url: target,
-        responseType: 'arraybuffer',
-        timeout: 15000,
-        onload: response => {
-          if (response.status < 200 || response.status >= 300 || !response.response) {
-            fail();
-            return;
-          }
-          tileResponseToDataUrl(response.response).then(dataUrl => {
-            page.clearTimeout(timeoutTimer);
-            if (tileCache.get(target) !== entry) {
+      try {
+        gmRequest({
+          method: 'GET',
+          url,
+          responseType: 'arraybuffer',
+          timeout: 11000,
+          anonymous: true,
+          headers: { Referer: `${page.location.origin}/` },
+          onload: response => {
+            if (current !== generation || entry.done) {
               return;
             }
-            entry.dataUrl = dataUrl;
-            tileFailures.delete(target);
-            for (const waiting of entry.waiters) {
-              if (imageTargets.get(waiting) === target) {
-                setNativeImageSource(waiting, entry.dataUrl);
-              }
+            if (response.status < 200 || response.status >= 300 || !response.response) {
+              retry();
+              return;
             }
-            entry.waiters.clear();
-            trimTileCache();
-          }, fail);
-        },
-        onerror: fail,
-        ontimeout: fail,
-        onabort: fail,
-      });
-    } catch {
-      fail();
-    }
+            tileResponseToDataUrl(response.response).then(dataUrl => {
+              if (current === generation) {
+                finish(dataUrl);
+              }
+            }, () => {
+              if (current === generation) {
+                retry();
+              }
+            });
+          },
+          onerror: () => {
+            if (current === generation) {
+              retry();
+            }
+          },
+          ontimeout: () => {
+            if (current === generation) {
+              retry();
+            }
+          },
+          onabort: () => {
+            if (current === generation) {
+              retry();
+            }
+          },
+        });
+      } catch {
+        retry();
+      }
+    };
+    request(requestUrls[0]);
   };
 
   const applyImageSource = (image, value) => {
