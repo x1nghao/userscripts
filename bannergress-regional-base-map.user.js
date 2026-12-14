@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bannergress Regional Base Map
 // @namespace    https://github.com/felixonmars/userscripts
-// @version      1.2.2
+// @version      1.2.3
 // @description  Replace Bannergress and OpenBanners maps with Gaode tiles in mainland China and Google Maps tiles elsewhere.
 // @match        https://bannergress.com/*
 // @match        https://openbanners.org/*
@@ -37,8 +37,8 @@
   const OSM_HOST = '.tile.openstreetmap.org';
   const OPENBANNERS = /(^|\.)openbanners\.org$/i.test(page.location.hostname);
   const TRANSPARENT_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
-  const MAX_BLOB_TILES = 600;
-  const BLOB_RETRY_MS = 60000;
+  const MAX_CACHED_TILES = 600;
+  const TILE_RETRY_MS = 60000;
 
   // Natural Earth 1:110m, Douglas-Peucker simplified. Used only to pick the
   // tile provider for a map viewport, not for the banner country lookup.
@@ -131,8 +131,8 @@
   const bannerProviders = new Map();
   const maps = new Set();
   const imageTargets = new WeakMap();
-  const blobTiles = new Map();
-  const blobFailures = new Map();
+  const tileCache = new Map();
+  const tileFailures = new Map();
 
   const decodePathPart = value => {
     try {
@@ -433,34 +433,60 @@
     if (url === value) {
       return null;
     }
-    if (OPENBANNERS && blobFailures.has(url) &&
-      Date.now() - blobFailures.get(url) < BLOB_RETRY_MS) {
+    if (OPENBANNERS && tileFailures.has(url) &&
+      Date.now() - tileFailures.get(url) < TILE_RETRY_MS) {
       return null;
     }
     return { url, proxy: OPENBANNERS };
   };
 
-  const trimBlobTiles = () => {
-    if (blobTiles.size <= MAX_BLOB_TILES) {
+  const trimTileCache = () => {
+    if (tileCache.size <= MAX_CACHED_TILES) {
       return;
     }
 
-    const inUse = new Set();
-    for (const image of document.querySelectorAll('img.leaflet-tile')) {
-      if (image.src.startsWith('blob:')) {
-        inUse.add(image.src);
-      }
-    }
-
-    for (const [key, entry] of blobTiles) {
-      if (blobTiles.size <= MAX_BLOB_TILES) {
+    for (const key of tileCache.keys()) {
+      if (tileCache.size <= MAX_CACHED_TILES) {
         break;
       }
-      if (entry.blobUrl && !inUse.has(entry.blobUrl)) {
-        page.URL.revokeObjectURL(entry.blobUrl);
-        blobTiles.delete(key);
-      }
+      tileCache.delete(key);
     }
+  };
+
+  const tileResponseToDataUrl = async payload => {
+    if (typeof payload === 'string' &&
+      (payload.startsWith('data:image/') || payload.startsWith('blob:'))) {
+      return payload;
+    }
+
+    let buffer;
+    if (payload && typeof payload.arrayBuffer === 'function') {
+      buffer = await payload.arrayBuffer();
+    } else if (payload instanceof ArrayBuffer || ArrayBuffer.isView(payload) ||
+      (payload && typeof payload.byteLength === 'number')) {
+      buffer = payload;
+    } else {
+      throw new Error('Unsupported tile response');
+    }
+
+    const bytes = ArrayBuffer.isView(buffer)
+      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+      : new Uint8Array(buffer);
+    const png = bytes.length >= 8 &&
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    const jpeg = bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const webp = bytes.length >= 12 &&
+      bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+    if (!png && !jpeg && !webp) {
+      throw new Error('Unexpected tile image data');
+    }
+    const mime = png ? 'image/png' : jpeg ? 'image/jpeg' : 'image/webp';
+    let binary = '';
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    }
+    return `data:${mime};base64,${btoa(binary)}`;
   };
 
   const setNativeImageSource = (image, value) => {
@@ -471,11 +497,11 @@
     }
   };
 
-  const loadBlobTile = (image, target, fallback) => {
-    let entry = blobTiles.get(target);
-    if (entry?.blobUrl) {
+  const loadProxiedTile = (image, target, fallback) => {
+    let entry = tileCache.get(target);
+    if (entry?.dataUrl) {
       if (imageTargets.get(image) === target) {
-        setNativeImageSource(image, entry.blobUrl);
+        setNativeImageSource(image, entry.dataUrl);
       }
       return;
     }
@@ -490,11 +516,13 @@
       return;
     }
 
-    entry = { blobUrl: null, waiters: new Set([image]) };
-    blobTiles.set(target, entry);
+    entry = { dataUrl: null, waiters: new Set([image]) };
+    tileCache.set(target, entry);
+    let timeoutTimer;
     const fail = () => {
-      blobTiles.delete(target);
-      blobFailures.set(target, Date.now());
+      page.clearTimeout(timeoutTimer);
+      tileCache.delete(target);
+      tileFailures.set(target, Date.now());
       for (const waiting of entry.waiters) {
         if (imageTargets.get(waiting) === target) {
           setNativeImageSource(waiting, fallback);
@@ -504,6 +532,7 @@
       }
       entry.waiters.clear();
     };
+    timeoutTimer = page.setTimeout(fail, 16000);
 
     try {
       gmRequest({
@@ -516,21 +545,21 @@
             fail();
             return;
           }
-          try {
-            const blob = new page.Blob([response.response], { type: 'image/png' });
-            entry.blobUrl = page.URL.createObjectURL(blob);
-          } catch {
-            fail();
-            return;
-          }
-          blobFailures.delete(target);
-          for (const waiting of entry.waiters) {
-            if (imageTargets.get(waiting) === target) {
-              setNativeImageSource(waiting, entry.blobUrl);
+          tileResponseToDataUrl(response.response).then(dataUrl => {
+            page.clearTimeout(timeoutTimer);
+            if (tileCache.get(target) !== entry) {
+              return;
             }
-          }
-          entry.waiters.clear();
-          trimBlobTiles();
+            entry.dataUrl = dataUrl;
+            tileFailures.delete(target);
+            for (const waiting of entry.waiters) {
+              if (imageTargets.get(waiting) === target) {
+                setNativeImageSource(waiting, entry.dataUrl);
+              }
+            }
+            entry.waiters.clear();
+            trimTileCache();
+          }, fail);
         },
         onerror: fail,
         ontimeout: fail,
@@ -564,15 +593,15 @@
     }
 
     if (imageTargets.get(image) === target.url) {
-      loadBlobTile(image, target.url, value);
+      loadProxiedTile(image, target.url, value);
       return;
     }
 
     imageTargets.set(image, target.url);
     image.dataset.bannergressBaseMap = currentProvider;
-    // Do not flash the OSM placeholder before the blob replacement arrives.
+    // Do not flash the OSM placeholder before the replacement tile arrives.
     setNativeImageSource(image, TRANSPARENT_PIXEL);
-    loadBlobTile(image, target.url, value);
+    loadProxiedTile(image, target.url, value);
   };
 
   const installImageHook = () => {
